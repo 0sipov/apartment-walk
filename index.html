@@ -1,0 +1,411 @@
+<!DOCTYPE html>
+<html lang="uk" data-static="1798057503" data-start="[3.3, 7.0]">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Прогулянка квартирою</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #16181d; color: #e8eaed; font: 14px "Segoe UI", sans-serif; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }
+  #bar { position: fixed; left: 12px; top: 12px; display: flex; gap: 10px; align-items: center; background: #16181dd9; padding: 8px 12px; border-radius: 8px; max-width: calc(100% - 48px); }
+  #dot { width: 10px; height: 10px; border-radius: 50%; background: #8b93a1; flex: none; }
+  #dot.on { background: #3ecf8e; }
+  #time { color: #a9b1bf; }
+  button { font: inherit; color: #fff; background: #2f6fd0; border: 0; border-radius: 6px; padding: 6px 12px; cursor: pointer; }
+  button:hover { background: #3b7de0; }
+  button:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+  #help { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); background: #16181dd9; padding: 12px 18px; border-radius: 8px; text-align: center; line-height: 1.6; pointer-events: none; width: max-content; max-width: calc(100% - 60px); }
+  #help b { color: #fff; }
+  #aim { position: fixed; left: 50%; top: 50%; width: 4px; height: 4px; margin: -2px; border-radius: 50%; background: #fffc; box-shadow: 0 0 2px #000; display: none; }
+  #stick { position: fixed; width: 120px; height: 120px; margin: -60px; border-radius: 50%; border: 2px solid #fffa; background: #16181d55; display: none; pointer-events: none; }
+  #stick i { position: absolute; left: 50%; top: 50%; width: 48px; height: 48px; margin: -24px; border-radius: 50%; background: #fffc; }
+  body.in #help { display: none; } body.in #aim { display: block; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="aim"></div>
+<div id="stick"><i></i></div>
+<div id="bar"><span id="dot"></span><span><span id="note">Підключаюся…</span> <span id="time"></span></span><button id="refresh">Оновити зараз</button></div>
+<div id="help"><b>Клацніть, щоб увійти у квартиру</b><br>WASD або стрілки: ходити · миша: дивитися · Shift: швидше<br>L: світильники · R: оновити з Fusion · Esc: вийти</div>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const STATIC = document.documentElement.dataset.static;      // опублікована копія без Fusion (walk_publish.py): час моделі
+const TOUCH = matchMedia("(pointer: coarse)").matches;
+const canvas = $("c"), gl = canvas.getContext("webgl2", { antialias: true });
+if (!gl) $("note").textContent = "Браузер не підтримує WebGL2: увімкніть апаратне прискорення";
+
+/* ---------- матриці (за стовпцями) ---------- */
+const sub = (a, b) => [a[0]-b[0], a[1]-b[1], a[2]-b[2]], dot = (a, b) => a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+const cross = (a, b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+const norm = a => { const l = Math.hypot(...a) || 1; return a.map(v => v / l); };
+function mul(a, b) { const o = new Float32Array(16); for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) for (let k = 0; k < 4; k++) o[c*4+r] += a[k*4+r] * b[c*4+k]; return o; }
+function view(eye, f, up) { const r = norm(cross(f, up)), u = cross(r, f); return basis(eye, r, u, f); }
+function basis(e, r, u, f) { return new Float32Array([r[0],u[0],-f[0],0, r[1],u[1],-f[1],0, r[2],u[2],-f[2],0, -dot(r,e),-dot(u,e),dot(f,e),1]); }
+function persp(fovy, asp, n, f) { const t = 1 / Math.tan(fovy/2); return new Float32Array([t/asp,0,0,0, 0,t,0,0, 0,0,(f+n)/(n-f),-1, 0,0,2*f*n/(n-f),0]); }
+
+/* ---------- шейдери ---------- */
+const MAX_LAMPS = 8, NEAR = 0.05, FAR = 15, LAMP_RES = 512, SUN_RES = 4096;
+const FACES = [ // напрям, право, верх
+  [[1,0,0],[0,0,-1],[0,1,0]], [[-1,0,0],[0,0,1],[0,1,0]], [[0,1,0],[1,0,0],[0,0,-1]],
+  [[0,-1,0],[1,0,0],[0,0,1]], [[0,0,1],[1,0,0],[0,1,0]], [[0,0,-1],[-1,0,0],[0,1,0]]];
+const vec = a => `vec3(${a.map(v => v.toFixed(1)).join(",")})`;
+function program(vs, fs) {
+  const p = gl.createProgram();
+  for (const [t, s] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const o = gl.createShader(t); gl.shaderSource(o, "#version 300 es\nprecision highp float;\n" + s); gl.compileShader(o);
+    if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(o));
+    gl.attachShader(p, o);
+  }
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  return p;
+}
+const depthProg = program(`layout(location=0) in vec3 p; uniform mat4 m; void main(){ gl_Position = m*vec4(p,1.); }`, `void main(){}`);
+const mainProg = program(`
+layout(location=0) in vec3 p; layout(location=1) in vec3 n; layout(location=2) in vec4 c; layout(location=3) in float k;
+uniform mat4 m; out vec3 P, N; out vec4 C; flat out int K;
+void main(){ P=p; N=n; C=c; K=int(k+.5); gl_Position=m*vec4(p,1.); }`, `
+precision highp sampler2DShadow; precision highp sampler2DArrayShadow;
+in vec3 P, N; in vec4 C; flat in int K; out vec4 o;
+uniform vec3 eye, sun; uniform mat4 sunM; uniform sampler2DShadow sunT; uniform sampler2DArrayShadow lampT;
+uniform vec3 lamps[${MAX_LAMPS}]; uniform int lampN; uniform float lampOn;
+const vec3 F[6]=vec3[6](${FACES.map(f => vec(f[0]))}); const vec3 R[6]=vec3[6](${FACES.map(f => vec(f[1]))}); const vec3 U[6]=vec3[6](${FACES.map(f => vec(f[2]))});
+float hash(vec2 v){ return fract(sin(dot(v,vec2(12.9898,78.233)))*43758.5453); }
+float sunLit(vec3 p){
+  vec3 q=(sunM*vec4(p,1.)).xyz*.5+.5; if(q.z>1.||any(lessThan(q.xy,vec2(0.)))||any(greaterThan(q.xy,vec2(1.)))) return 1.;
+  float a=hash(gl_FragCoord.xy)*6.283, s=0.;
+  for(int i=0;i<12;i++){ float r=sqrt((float(i)+.5)/12.)*5./${SUN_RES}., t=a+float(i)*2.4; s+=texture(sunT,vec3(q.xy+r*vec2(cos(t),sin(t)),q.z)); }
+  return s/12.;
+}
+float lampLit(int i, vec3 p){
+  vec3 d=p-lamps[i], a=abs(d); int f = a.x>a.y&&a.x>a.z ? (d.x>0.?0:1) : a.y>a.z ? (d.y>0.?2:3) : (d.z>0.?4:5);
+  float z=dot(d,F[f])-.015; if(z<${NEAR}) return 1.;
+  vec2 uv=vec2(dot(d,R[f]),dot(d,U[f]))/z*.5+.5;
+  float dep=.5+.5*(${((FAR+NEAR)/(FAR-NEAR)).toFixed(6)}-${(2*FAR*NEAR/(FAR-NEAR)).toFixed(6)}/z), s=0., a0=hash(gl_FragCoord.xy+float(i))*6.283;
+  for(int j=0;j<6;j++){ float r=sqrt((float(j)+.5)/6.)*4./${LAMP_RES}., t=a0+float(j)*2.4;
+    s+=texture(lampT,vec4(clamp(uv+r*vec2(cos(t),sin(t)),.002,.998),float(i*6+f),dep)); }
+  return s/6.;
+}
+vec3 aces(vec3 x){ return clamp(x*(2.51*x+.03)/(x*(2.43*x+.59)+.14),0.,1.); }
+void main(){
+  vec3 V=normalize(eye-P), n=normalize(N); if(dot(n,V)<0.) n=-n;
+  vec3 alb=pow(C.rgb,vec3(2.2)); float gloss=.12;
+  if(K==1){ // підлога: дошки 14 см
+    float row=floor(P.x/.14), z=P.z/1.4+hash(vec2(row,3.))*7., b=floor(z);
+    alb*=.86+.24*hash(vec2(row,b)); alb*=.96+.06*sin(P.z*9.+hash(vec2(row,b))*30.+sin(P.x*60.));
+    vec2 e=vec2(abs(fract(P.x/.14)-.5),abs(fract(z)-.5)), w=fwidth(vec2(P.x/.14,z));
+    alb*=1.-.35*max(smoothstep(.49-w.x,.5,e.x),smoothstep(.499-w.y,.5,e.y)); gloss=.25;
+  }
+  if(K==2) gloss=1.;
+  if(K==3){ o=vec4(aces(mix(vec3(.5),vec3(1.7,1.55,1.3),lampOn)),1.); o.rgb=pow(o.rgb,vec3(1./2.2)); return; }
+  vec3 q=P+n*.02;
+  vec3 light=mix(vec3(.30,.28,.26),vec3(.42,.46,.52),n.y*.5+.5)*(.92+.08*n.x);
+  vec3 spec=vec3(0.);
+  float ns=max(dot(n,sun),0.);
+  if(ns>0.){ float s=sunLit(q); light+=vec3(3.0,2.75,2.3)*ns*s; spec+=vec3(2.)*s*pow(max(dot(n,normalize(sun+V)),0.),60.); }
+  if(lampOn>0.) for(int i=0;i<lampN;i++){
+    vec3 d=lamps[i]-P; float r2=dot(d,d); vec3 l=d/sqrt(r2); float nl=max(dot(n,l),0.); if(nl<=0.||r2>120.) continue;
+    float s=lampLit(i,q)/(1.+r2*.55); light+=vec3(1.75,1.55,1.25)*nl*s; spec+=vec3(1.)*s*pow(max(dot(n,normalize(l+V)),0.),50.);
+  }
+  float fr=pow(1.-max(dot(n,V),0.),5.);
+  vec3 r=reflect(-V,n), env=mix(vec3(.35,.33,.3),vec3(.75,.8,.88),smoothstep(-.3,.6,r.y));
+  vec3 col=alb*light+spec*gloss+env*fr*gloss*.6;
+  if(K==2) col=mix(col,env*.9,.6);
+  o=vec4(pow(aces(col*.95),vec3(1./2.2)), C.a<.99 ? clamp(C.a*.6+fr*.5,0.,1.) : 1.);
+}`);
+const uni = name => gl.getUniformLocation(mainProg, name), U = {};
+for (const k of ["m","eye","sun","sunM","sunT","lampT","lamps","lampN","lampOn"]) U[k] = uni(k);
+const depthM = gl.getUniformLocation(depthProg, "m");
+
+function depthTexture(target, size, layers) {
+  const t = gl.createTexture(); gl.bindTexture(target, t);
+  if (layers) gl.texStorage3D(target, 1, gl.DEPTH_COMPONENT24, size, size, layers); else gl.texStorage2D(target, 1, gl.DEPTH_COMPONENT24, size, size);
+  for (const [k, v] of [[gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE], [gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR],
+    [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(target, k, v);
+  return t;
+}
+const sunTex = depthTexture(gl.TEXTURE_2D, SUN_RES), lampTex = depthTexture(gl.TEXTURE_2D_ARRAY, LAMP_RES, MAX_LAMPS * 6), fbo = gl.createFramebuffer();
+
+/* ---------- модель із Fusion ---------- */
+const bytes = s => Uint8Array.from(atob(s), c => c.charCodeAt(0)).buffer;
+const isGlass = b => b.opacity < 0.95 || /скл(о|опакет)/i.test(b.name);
+const PASSABLE = /двер|^штори|карниз|світильник/i;       // крізь двері й штори можна проходити
+const DEFAULTS = [[/підлог/i, [196,160,120]], [/стін/i, [238,234,226]], [/двер/i, [214,196,170]], [/балкон/i, [190,188,184]], [/рам|вікн/i, [245,245,245]]];
+let scene = null;   // {batches, solids, lamps, sun, sunM, bounds}
+
+function buildScene(model) {
+  const bodies = model.bodies.map(b => {
+    const p = new Float32Array(bytes(b.pos)), n = new Float32Array(bytes(b.nor)), idx = new Uint32Array(bytes(b.idx));
+    for (const [a, s] of [[p, 0.01], [n, 1]]) for (let i = 0; i < a.length; i += 3) { const y = a[i+1]; a[i] *= s; a[i+1] = a[i+2] * s; a[i+2] = -y * s; }
+    const lo = [1e9,1e9,1e9], hi = [-1e9,-1e9,-1e9];
+    p.forEach((v, i) => { lo[i%3] = Math.min(lo[i%3], v); hi[i%3] = Math.max(hi[i%3], v); });
+    const color = b.color || (DEFAULTS.find(d => d[0].test(b.name)) || [0, [205,205,205]])[1];
+    const kind = /підлог/i.test(b.name) ? 1 : /^дзеркало/i.test(b.name) ? 2 : /світильник/i.test(b.name) ? 3 : 0;
+    return { name: b.name, p, n, idx, lo, hi, color, kind, alpha: isGlass(b) ? Math.min(b.opacity, 0.4) : 1 };
+  });
+  // стелі в моделі немає: копіюємо верх підлоги на висоту стін
+  const walls = bodies.find(b => /^стіни/i.test(b.name)), floor = bodies.find(b => /^підлога/i.test(b.name));
+  if (walls && floor) {
+    const idx = [];
+    for (let i = 0; i < floor.idx.length; i += 3) if (floor.n[floor.idx[i]*3+1] > 0.9 && floor.p[floor.idx[i]*3+1] > floor.hi[1] - 0.01) idx.push(...floor.idx.slice(i, i+3));
+    const y = walls.hi[1] + 0.001;
+    for (const up of [0, 0.15]) {   // другий шар зверху не пропускає сонце в щілину між стіною і стелею
+    const p = floor.p.slice(), n = new Float32Array(p.length);
+    for (let i = 1; i < p.length; i += 3) { p[i] = y + up; n[i] = up ? 1 : -1; }
+    bodies.push({ name: "Стеля", p, n, idx: Uint32Array.from(idx), lo: [floor.lo[0], y + up, floor.lo[2]], hi: [floor.hi[0], y + up, floor.hi[2]], color: [246,245,242], kind: 0, alpha: 1 });
+    }
+  }
+  const lo = [1e9,1e9,1e9], hi = [-1e9,-1e9,-1e9];
+  for (const b of bodies) for (let i = 0; i < 3; i++) { lo[i] = Math.min(lo[i], b.lo[i]); hi[i] = Math.max(hi[i], b.hi[i]); }
+  const mid = b => [0,1,2].map(i => (b.lo[i] + b.hi[i]) / 2);
+  const lamps = bodies.filter(b => b.kind === 3).slice(0, MAX_LAMPS).map(b => { const c = mid(b); return [c[0], b.lo[1] - 0.06, c[2]]; });
+  // сонце світить з боку вікон
+  const wins = bodies.filter(b => /вікн/i.test(b.name)).map(mid), c = floor ? mid(floor) : mid({ lo, hi });
+  let az = [0.4, 0, 0.9];
+  if (wins.length) az = norm([0, 0, 0].map((_, i) => i === 1 ? 0 : wins.reduce((s, w) => s + w[i], 0) / wins.length - c[i]));
+  const a = 0.45, dir = norm([az[0]*Math.cos(a) - az[2]*Math.sin(a), 0.75, az[0]*Math.sin(a) + az[2]*Math.cos(a)]);
+  const center = mid({ lo, hi }), rad = Math.hypot(...sub(hi, lo)) / 2 + 0.2;
+  const ortho = new Float32Array([1/rad,0,0,0, 0,1/rad,0,0, 0,0,-1/rad,0, 0,0,-1,1]);
+  const sunM = mul(ortho, view(center.map((v, i) => v + dir[i] * rad), dir.map(v => -v), [0,1,0]));
+
+  const batches = {};
+  for (const [key, list] of [["solid", bodies.filter(b => b.alpha === 1 && b.kind !== 3)], ["lamp", bodies.filter(b => b.kind === 3)], ["glass", bodies.filter(b => b.alpha < 1)]]) {
+    const nv = list.reduce((s, b) => s + b.p.length / 3, 0), data = new Float32Array(nv * 11), idx = [];
+    let v = 0;
+    for (const b of list) {
+      for (const i of b.idx) idx.push(i + v);
+      for (let i = 0; i < b.p.length; i += 3, v++) data.set([b.p[i],b.p[i+1],b.p[i+2], b.n[i],b.n[i+1],b.n[i+2], b.color[0]/255,b.color[1]/255,b.color[2]/255,b.alpha, b.kind], v * 11);
+    }
+    const vao = gl.createVertexArray(), vb = gl.createBuffer(), ib = gl.createBuffer();
+    gl.bindVertexArray(vao); gl.bindBuffer(gl.ARRAY_BUFFER, vb); gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(idx), gl.STATIC_DRAW);
+    [[3,0],[3,12],[4,24],[1,40]].forEach(([n, off], i) => { gl.enableVertexAttribArray(i); gl.vertexAttribPointer(i, n, gl.FLOAT, false, 44, off); });
+    gl.bindVertexArray(null);
+    batches[key] = { vao, vb, ib, count: idx.length };
+  }
+  // трикутники для зіткнень
+  const solids = bodies.filter(b => !PASSABLE.test(b.name)).map(b => {
+    const tris = [];
+    for (let i = 0; i < b.idx.length; i += 3) {
+      const t = [0,1,2].map(k => { const j = b.idx[i+k]*3; return [b.p[j], b.p[j+1], b.p[j+2]]; }), xs = t.map(q => q[0]), ys = t.map(q => q[1]), zs = t.map(q => q[2]);
+      const nn = norm(cross(sub(t[1], t[0]), sub(t[2], t[0])));
+      tris.push({ t, up: Math.abs(nn[1]), x0: Math.min(...xs), x1: Math.max(...xs), y0: Math.min(...ys), y1: Math.max(...ys), z0: Math.min(...zs), z1: Math.max(...zs) });
+    }
+    return { name: b.name, lo: b.lo, hi: b.hi, tris };
+  });
+  if (scene) for (const b of Object.values(scene.batches)) { gl.deleteVertexArray(b.vao); gl.deleteBuffer(b.vb); gl.deleteBuffer(b.ib); }
+  scene = { batches, solids, lamps, sun: dir, sunM, lo, hi, center: c };
+  shadows();
+}
+const draw = b => { if (b.count) { gl.bindVertexArray(b.vao); gl.drawElements(gl.TRIANGLES, b.count, gl.UNSIGNED_INT, 0); } };
+
+function shadows() {   // модель нерухома, тому тіні рахуємо один раз на оновлення
+  gl.useProgram(depthProg); gl.bindFramebuffer(gl.FRAMEBUFFER, fbo); gl.enable(gl.DEPTH_TEST); gl.depthMask(true); gl.disable(gl.BLEND);
+  gl.drawBuffers([gl.NONE]); gl.readBuffer(gl.NONE); gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(1.5, 2);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, sunTex, 0);
+  gl.viewport(0, 0, SUN_RES, SUN_RES); gl.clear(gl.DEPTH_BUFFER_BIT); gl.uniformMatrix4fv(depthM, false, scene.sunM); draw(scene.batches.solid);
+  const pr = persp(Math.PI/2, 1, NEAR, FAR); gl.viewport(0, 0, LAMP_RES, LAMP_RES);
+  scene.lamps.forEach((l, i) => FACES.forEach(([f, r, u], j) => {
+    gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, lampTex, 0, i*6+j); gl.clear(gl.DEPTH_BUFFER_BIT);
+    gl.uniformMatrix4fv(depthM, false, mul(pr, basis(l, r, u, f))); draw(scene.batches.solid);
+  }));
+  gl.disable(gl.POLYGON_OFFSET_FILL); gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+}
+
+/* ---------- гравець і зіткнення ---------- */
+const EYE = 1.65, RADIUS = 0.2, STEP = 0.35, HEAD = 1.75;
+const me = { x: 0, y: 0, z: 0, eye: EYE, yaw: 0, pitch: 0, ready: false };
+let lampOn = 1;
+
+function clip(poly, y, above) {
+  const out = [];
+  poly.forEach((a, i) => {
+    const b = poly[(i+1) % poly.length], ia = above ? a[1] >= y : a[1] <= y, ib = above ? b[1] >= y : b[1] <= y;
+    if (ia) out.push(a);
+    if (ia !== ib) { const t = (y - a[1]) / (b[1] - a[1]); out.push([a[0]+(b[0]-a[0])*t, y, a[2]+(b[2]-a[2])*t]); }
+  });
+  return out;
+}
+/* Викликає f(dx, dz, відстань) для кожного ребра ближче за r на висоті тіла гравця. */
+function near(x, y, z, r, f) {
+  const lo = y + STEP, hi = y + HEAD;
+  for (const s of scene.solids) {
+    if (x+r < s.lo[0] || x-r > s.hi[0] || z+r < s.lo[2] || z-r > s.hi[2] || hi < s.lo[1] || lo > s.hi[1]) continue;
+    for (const t of s.tris) {
+      if (x+r < t.x0 || x-r > t.x1 || z+r < t.z0 || z-r > t.z1 || hi < t.y0 || lo > t.y1) continue;
+      const poly = clip(clip(t.t, lo, true), hi, false);
+      for (let i = 0; i < poly.length; i++) {
+        const a = poly[i], b = poly[(i+1) % poly.length], ex = b[0]-a[0], ez = b[2]-a[2], l2 = ex*ex+ez*ez;
+        const k = l2 ? Math.max(0, Math.min(1, ((x-a[0])*ex + (z-a[2])*ez) / l2)) : 0, dx = x-a[0]-ex*k, dz = z-a[2]-ez*k, d = Math.hypot(dx, dz);
+        if (d < r && f(dx, dz, d) === true) return true;
+      }
+    }
+  }
+  return false;
+}
+/* Висоти, на яких вертикаль (x, z) перетинає тіло. */
+function hits(s, x, z, f) {
+  if (x < s.lo[0] || x > s.hi[0] || z < s.lo[2] || z > s.hi[2]) return;
+  for (const t of s.tris) {
+    if (x < t.x0 || x > t.x1 || z < t.z0 || z > t.z1 || t.up < 1e-4) continue;
+    const [a, b, c] = t.t, d = (b[2]-c[2])*(a[0]-c[0]) + (c[0]-b[0])*(a[2]-c[2]);
+    const u = ((b[2]-c[2])*(x-c[0]) + (c[0]-b[0])*(z-c[2])) / d, v = ((c[2]-a[2])*(x-c[0]) + (a[0]-c[0])*(z-c[2])) / d;
+    if (u >= 0 && v >= 0 && u+v <= 1) f(u*a[1] + v*b[1] + (1-u-v)*c[1], t);
+  }
+}
+function ground(x, y, z) {
+  let g = null;
+  for (const s of scene.solids) if (s.lo[1] <= y + STEP) hits(s, x, z, (h, t) => { if (t.up > 0.7 && h <= y + STEP && h > y - 1 && (g === null || h > g)) g = h; });
+  return g;
+}
+function inside(x, y, z) {   // точка всередині шафи чи стіни?
+  return scene.solids.some(s => {
+    if (s.name === "Стеля") return false;
+    const above = new Set(); hits(s, x, z, h => { if (h > y + 0.6) above.add(h.toFixed(3)); });
+    return above.size % 2 === 1;
+  });
+}
+const free = (x, y, z) => ground(x, y, z) !== null && !near(x, y, z, RADIUS - 0.005, () => true) && !inside(x + 0.0013, y, z + 0.0017);
+function settle() {          // найближче вільне місце
+  if (free(me.x, me.y, me.z)) return true;
+  for (let r = 0.1; r < 12; r += 0.1) for (let i = 0, n = Math.ceil(r * 40); i < n; i++) {
+    const x = me.x + r * Math.cos(i / n * 6.2832), z = me.z + r * Math.sin(i / n * 6.2832);
+    if (free(x, me.y, z)) { me.x = x; me.z = z; me.y = ground(x, me.y, z); return true; }
+  }
+  return false;
+}
+function move(dx, dz) {
+  const n = Math.max(1, Math.ceil(Math.hypot(dx, dz) / 0.06));
+  for (let i = 0; i < n; i++) {
+    let x = me.x + dx / n, z = me.z + dz / n;
+    for (let k = 0; k < 5; k++) if (!near(x, me.y, z, RADIUS, (px, pz, d) => { if (d > 1e-6) { x += px/d*(RADIUS-d); z += pz/d*(RADIUS-d); return true; } })) break;
+    const g = ground(x, me.y, z);
+    if (g === null || near(x, me.y, z, RADIUS - 0.02, () => true)) return;
+    me.x = x; me.z = z; me.y = g;
+  }
+}
+
+/* ---------- керування ---------- */
+const keys = new Set();
+const MOVE = { KeyW: [1,0], ArrowUp: [1,0], KeyS: [-1,0], ArrowDown: [-1,0], KeyA: [0,-1], ArrowLeft: [0,-1], KeyD: [0,1], ArrowRight: [0,1] };
+const look = e => { me.yaw -= e.movementX * 0.0022; me.pitch = Math.max(-1.5, Math.min(1.5, me.pitch - e.movementY * 0.0022)); };
+addEventListener("keydown", e => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (MOVE[e.code]) e.preventDefault();
+  keys.add(e.code);
+  if (e.repeat) return;
+  if (e.code === "KeyL") lampOn = 1 - lampOn;
+  if (e.code === "KeyR" && !STATIC) refresh("button");
+});
+addEventListener("keyup", e => keys.delete(e.code));
+addEventListener("blur", () => keys.clear());
+canvas.addEventListener("click", () => { if (TOUCH) return; const p = canvas.requestPointerLock(); if (p) p.catch(() => {}); });
+document.addEventListener("pointerlockchange", () => document.body.classList.toggle("in", document.pointerLockElement === canvas));
+addEventListener("mousemove", e => { if (document.pointerLockElement === canvas) look(e); });
+
+/* Телефон: палець на лівій половині веде, на правій повертає погляд. */
+const stick = { id: null, x: 0, y: 0, f: 0, s: 0 }, eyeTouch = { id: null, x: 0, y: 0 };
+const knob = () => { $("stick").firstChild.style.transform = `translate(${stick.s*60}px,${-stick.f*60}px)`; };
+canvas.addEventListener("pointerdown", e => {
+  if (e.pointerType === "mouse") return;
+  document.body.classList.add("in");
+  const t = e.clientX < innerWidth / 2 && stick.id === null ? stick : eyeTouch;
+  t.id = e.pointerId; t.x = e.clientX; t.y = e.clientY;
+  if (t === stick) { $("stick").style.cssText = `display:block;left:${t.x}px;top:${t.y}px`; knob(); }
+});
+addEventListener("pointermove", e => {
+  if (e.pointerId === stick.id) {
+    const dx = (e.clientX - stick.x) / 60, dy = (stick.y - e.clientY) / 60, l = Math.max(1, Math.hypot(dx, dy));
+    stick.s = dx / l; stick.f = dy / l; knob();
+  } else if (e.pointerId === eyeTouch.id) {
+    look({ movementX: -(e.clientX - eyeTouch.x) * 2, movementY: -(e.clientY - eyeTouch.y) * 2 });
+    eyeTouch.x = e.clientX; eyeTouch.y = e.clientY;
+  }
+});
+for (const k of ["pointerup", "pointercancel"]) addEventListener(k, e => {
+  if (e.pointerId === stick.id) Object.assign(stick, { id: null, f: 0, s: 0 }), $("stick").style.display = "none";
+  if (e.pointerId === eyeTouch.id) eyeTouch.id = null;
+});
+if (TOUCH) $("help").innerHTML = "<b>Торкніться, щоб увійти у квартиру</b><br>Палець ліворуч: ходити · палець праворуч: дивитися";
+else if (STATIC) $("help").innerHTML = "<b>Клацніть, щоб увійти у квартиру</b><br>WASD або стрілки: ходити · миша: дивитися · Shift: швидше<br>L: світильники · Esc: вийти";
+
+/* ---------- зв'язок ---------- */
+const refresh = why => fetch("/refresh", { method: "POST", headers: { "X-Walk": "1" }, body: why }).catch(() => {});
+$("refresh").onclick = e => { e.target.blur(); refresh("button"); };
+let shown = "", loading = false, status = null;
+async function sync() {
+  if (loading || !status || !status.version || status.version === shown) return;
+  loading = true;
+  try {
+    const want = status.version, r = await fetch(STATIC ? "model.json" : "/model");
+    if (r.ok) {
+      buildScene(await r.json()); shown = want;
+      if (!me.ready) {
+        let s = null; try { s = JSON.parse(sessionStorage.walk || "null"); } catch {}
+        if (s) Object.assign(me, s);
+        else { me.x = status.start[0]; me.z = -status.start[1]; me.yaw = Math.atan2(scene.center[0]-me.x, scene.center[2]-me.z); }
+        me.ready = true;
+      }
+      settle();
+    }
+  } catch (e) { $("note").textContent = "Не вдалося показати модель: " + e.message; console.error(e); }
+  loading = false;
+  if (status.version !== shown) setTimeout(sync, 1000);
+}
+if (STATIC) {
+  $("dot").style.display = "none";
+  $("note").textContent = "Прогулянка квартирою";
+  $("time").textContent = "· модель від " + new Date(STATIC * 1000).toLocaleDateString("uk", { day: "numeric", month: "long", year: "numeric" });
+  $("refresh").textContent = "Світло";
+  $("refresh").onclick = e => { e.target.blur(); lampOn = 1 - lampOn; };
+  status = { version: STATIC, start: JSON.parse(document.documentElement.dataset.start) };
+  sync();
+}
+const es = STATIC ? {} : new EventSource("/events");
+es.onmessage = e => {
+  status = JSON.parse(e.data);
+  $("dot").className = status.online ? "on" : "";
+  $("dot").title = status.online ? "Fusion на зв'язку" : "Fusion не запущений через ToolHub";
+  $("note").textContent = status.note;
+  $("time").textContent = status.updated ? `· ${new Date(status.updated*1000).toLocaleString("uk", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", second: "2-digit" })}` + (status.reason ? ` (${status.reason})` : "") : "";
+  sync();
+};
+es.onerror = () => { $("dot").className = ""; $("note").textContent = "Прогулянку зупинено: відкрийте її з ToolHub"; $("time").textContent = ""; };
+if (!STATIC) refresh("open");
+addEventListener("pagehide", () => { if (me.ready) sessionStorage.walk = JSON.stringify({ x: me.x, y: me.y, z: me.z, yaw: me.yaw, pitch: me.pitch }); });
+
+/* ---------- кадр ---------- */
+let last = 0;
+function frame(t) {
+  requestAnimationFrame(frame);
+  const dt = Math.min((t - last) / 1000, 0.1); last = t;
+  const dpr = Math.min(devicePixelRatio, TOUCH ? 1.5 : 2), w = Math.round(innerWidth * dpr), h = Math.round(innerHeight * dpr);
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  gl.viewport(0, 0, w, h); gl.depthMask(true); gl.clearColor(0.72, 0.82, 0.92, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  if (!scene || !me.ready) return;
+  let f = 0, s = 0; for (const k of keys) if (MOVE[k]) { f += MOVE[k][0]; s += MOVE[k][1]; }
+  f += stick.f; s += stick.s;
+  if (f || s) {
+    const v = (keys.has("ShiftLeft") || keys.has("ShiftRight") ? 3.2 : 1.5) * dt / Math.max(1, Math.hypot(f, s)), sn = Math.sin(me.yaw), cs = Math.cos(me.yaw);
+    move((sn*f - cs*s) * v, (cs*f + sn*s) * v);
+  }
+  me.eye += (me.y + EYE - me.eye) * Math.min(1, dt * 12);
+  const eye = [me.x, me.eye, me.z], cp = Math.cos(me.pitch), dir = [Math.sin(me.yaw)*cp, Math.sin(me.pitch), Math.cos(me.yaw)*cp];
+  gl.useProgram(mainProg); gl.enable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
+  gl.uniformMatrix4fv(U.m, false, mul(persp(1.15, w/h, 0.04, 80), view(eye, dir, [0,1,0])));
+  gl.uniform3fv(U.eye, eye); gl.uniform3fv(U.sun, scene.sun); gl.uniformMatrix4fv(U.sunM, false, scene.sunM);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, sunTex); gl.uniform1i(U.sunT, 0);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D_ARRAY, lampTex); gl.uniform1i(U.lampT, 1);
+  if (scene.lamps.length) gl.uniform3fv(U.lamps, scene.lamps.flat());
+  gl.uniform1i(U.lampN, scene.lamps.length); gl.uniform1f(U.lampOn, lampOn);
+  draw(scene.batches.solid); draw(scene.batches.lamp);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
+  draw(scene.batches.glass); gl.depthMask(true);
+}
+if (gl) requestAnimationFrame(frame);
+</script>
+</body>
+</html>
