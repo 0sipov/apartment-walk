@@ -304,7 +304,9 @@ addEventListener("keyup", e => keys.delete(e.code));
 addEventListener("blur", () => keys.clear());
 canvas.addEventListener("click", () => { if (TOUCH) return; const p = canvas.requestPointerLock(); if (p) p.catch(() => {}); });
 document.addEventListener("pointerlockchange", () => document.body.classList.toggle("in", document.pointerLockElement === canvas));
-addEventListener("mousemove", e => { if (document.pointerLockElement === canvas) look(e); });
+addEventListener("mousemove", e => { if (document.pointerLockElement === canvas) look(e);
+  else if (e.buttons & 1 && e.target === canvas && !TOUCH) look({ movementX: -e.movementX * 1.5, movementY: -e.movementY * 1.5 });   // браузер не дав захопити мишу: тягнемо
+});
 
 /* Телефон: палець на лівій половині веде, на правій повертає погляд. */
 const stick = { id: null, x: 0, y: 0, f: 0, s: 0 }, eyeTouch = { id: null, x: 0, y: 0 };
